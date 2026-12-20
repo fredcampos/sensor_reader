@@ -3,7 +3,7 @@
 #include <HTTPClient.h>
 #include <Arduino_JSON.h>
 #include <base64.h>
-#include "secrets.h"
+#include "env.h"
 
 #define DHTPIN 4
 #define DHTTYPE DHT11
@@ -20,32 +20,28 @@ void connectWiFi() {
   WiFi.mode(WIFI_STA);
   WiFi.begin(ssid, password);
   Serial.print("Connecting");
+  String deviceName = "esp32-" + String((uint32_t)ESP.getEfuseMac(), HEX);
+  WiFi.setHostname(deviceName.c_str());
 
   unsigned long start = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - start < 20000) {
     delay(500);
     Serial.print(".");
   }
-  Serial.println();
 
   if (WiFi.status() == WL_CONNECTED) {
-    Serial.print("Connected, IP: ");
-    Serial.println(WiFi.localIP());
-
+    Serial.print(" Connected to WiFi");
   } else {
     Serial.println("Wi-Fi connection failed");
   }
-}
 
-/**
-{
-  "sensorId": "sensor-1",
-  "sensorName": "greenhouse-west",
-  "observedAt": "2026-01-30T12:00:00Z",
-  "temperature": { "value": 22.5, "unit": "C" },
-  "moisture": { "value": 45, "unit": "%" }
+  WiFiClient test;
+  IPAddress ip;
+  ip.fromString(host_name);   
+  Serial.printf("WiFi status: %d, my IP: %s, device name: %s\n", WiFi.status(), WiFi.localIP().toString().c_str(), deviceName.c_str());
+  Serial.println(test.connect(ip, 3000) ? "TCP ok :-D" : "TCP failed :-()"); 
+  test.stop();
 }
-*/
 
 int submitReadings(float humidity, float temperature) {
   if (WiFi.status() != WL_CONNECTED) return 0;
@@ -55,49 +51,42 @@ int submitReadings(float humidity, float temperature) {
   if (getLocalTime(&timeinfo, 10000)) {
     strftime(observedAt, sizeof(observedAt), "%Y-%m-%dT%H:%M:%SZ", &timeinfo);
   }
-  String hostname = "192.168.1.7";
-  String port = "3000";
-  String path = "/api/v1/reports";
-  String url = "http://" + hostname + ":" + port + "" + path;
-
+  char url[60] = "";
+  sprintf(url, "http://%s:%s/api/v1/reports", host_name, "3000");
   JSONVar doc;
   doc["humidity"]["value"] = humidity;
-  doc["humidity"]["unit"] =  "%";
-  doc["temperature"]["unit"] = temperature;
-  doc["temperature"]["value"] = "C";
+  doc["humidity"]["unit"] = "%";
+  doc["temperature"]["unit"] = "C";
+  doc["temperature"]["value"] = temperature;
   doc["observedAt"] = observedAt;
-  String jsonString = JSON.stringify(doc);
- 
-  Serial.println(jsonString);
+  doc["deviceId"] = WiFi.getHostname();
 
-  String authString = String(auth_username) + ":" + String(auth_password);
-  String encodedString =  base64::encode(authString);
-
-  // Serial.println(encodedString);
-  String encodedAuth = "Basic " + encodedString;
-
+  char auth[20];
+  sprintf(auth, "%s:%s", auth_username, auth_password);
+  String authString = "Basic " +  base64::encode(String(auth));
   HTTPClient http;  
   http.begin(url);  
-  http.addHeader("Authorisation", encodedAuth);
+  
+  http.addHeader("Authorization", authString);
   http.addHeader("Content-Type", "application/json");
+  String json = JSON.stringify(doc);
+  Serial.print("Uploading: ");
+  Serial.println(json);
+
+  int httpCode = http.POST(json);
   
-  int httpCode = http.POST(jsonString);
-  
-  if (httpCode > 0) {
-    
-    if (httpCode == HTTP_CODE_OK) {
-      String payload = http.getString();
-      Serial.println(payload);
+  if (httpCode > 0) {    
+    if (httpCode >= 200 && httpCode < 300) {
+      Serial.print("Result: ");
+      Serial.println(http.getString());
     } else {
-      // HTTP header has been send and Server response header has been handled
       Serial.printf("[HTTP] GET/POST... code: %d\n", httpCode);
     }
   } else {
-    Serial.println("Nothing happened");
-    Serial.println(http.getString());
+     Serial.printf("[HTTP] failed: %d (%s)\n", httpCode, http.errorToString(httpCode).c_str());
+    
   }
   http.end();
-
   return 1;
 }
 
@@ -112,13 +101,12 @@ void setup() {
 }
 
 void loop() {
-  delay(5000);
+  delay(reading_delay);
 
   if (WiFi.status() != WL_CONNECTED) {
     Serial.println("Wi-Fi lost, reconnecting");
     connectWiFi();
   }
-
 
   float humidity = dht.readHumidity();
   float temperature = dht.readTemperature();
@@ -127,8 +115,6 @@ void loop() {
     Serial.println("Read failed, check wiring");
     return;
   }
-
-  // Serial.printf("Temp: %.1f C  Humidity: %.1f %%\n", temperature, humidity);
 
   int result = submitReadings(humidity, temperature);
 }

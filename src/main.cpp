@@ -3,6 +3,9 @@
 #include <DHT.h>
 #include <WiFi.h>
 #include <time.h>
+#include <Wire.h>
+#include <Adafruit_SSD1306.h>
+#include <stdarg.h>
 
 #include "env.h"
 #include "report.h"
@@ -17,6 +20,28 @@ DHT dht(DHT_PIN, DHT11);
 WiFiClient wifi;
 HttpClient http(wifi, host_name, SERVER_PORT);
 char deviceName[20];
+Adafruit_SSD1306 display(128, 64, &Wire, -1);
+
+bool oledConnected() {
+  Wire.beginTransmission(0x3C);
+  return Wire.endTransmission() == 0;  // 0 means the device answered
+}
+
+void showMessage(const char *format, ...) {
+  if (!oledConnected()) return;
+
+  char buffer[128];
+  va_list args;
+  va_start(args, format);
+  vsnprintf(buffer, sizeof(buffer), format, args);
+  va_end(args);
+  
+  display.clearDisplay();
+  display.setCursor(0, 0);
+  display.printf(buffer);
+  display.display();
+
+}
 
 bool connectWiFi() {
   WiFi.setHostname(deviceName);  // must come before WiFi.mode()
@@ -36,6 +61,9 @@ bool connectWiFi() {
   }
   Serial.printf(" connected, IP %s, name %s\n",
                 WiFi.localIP().toString().c_str(), deviceName);
+  showMessage("IP %s\n%s", 
+    WiFi.localIP().toString().c_str(), 
+    deviceName);
   return true;
 }
 
@@ -43,6 +71,14 @@ bool currentTimeUtc(char *out, size_t size) {
   struct tm now;
   if (!getLocalTime(&now)) return false;
   return strftime(out, size, "%Y-%m-%dT%H:%M:%SZ", &now) > 0;
+}
+
+void showReadings(float humidity, float temperature) {
+  if (!oledConnected()) return;
+  display.clearDisplay();
+  display.setCursor(0, 0);
+  display.printf("%.1f C\n%.0f %% hum", temperature, humidity);
+  display.display();
 }
 
 bool postReport(const char *json) {
@@ -79,6 +115,7 @@ void readAndSubmit() {
     Serial.println("Read failed, check wiring");
     return;
   }
+  showReadings(humidity, temperature);
 
   char observedAt[21];
   if (!currentTimeUtc(observedAt, sizeof(observedAt))) {
@@ -89,7 +126,7 @@ void readAndSubmit() {
   char json[256];
   if (!buildReport(json, sizeof(json), humidity, temperature, observedAt, deviceName)) {
     Serial.println("Payload too large");
-    return;
+    return;    
   }
 
   Serial.printf("Uploading: %s\n", json);
@@ -100,6 +137,13 @@ void readAndSubmit() {
 
 void setup() {
   Serial.begin(115200);
+
+  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+    Serial.println("OLED init failed");
+  }
+  display.setTextSize(2);
+  display.setTextColor(SSD1306_WHITE);
+
   dht.begin();
 
   snprintf(deviceName, sizeof(deviceName), "esp32-%06x",
@@ -107,6 +151,8 @@ void setup() {
 
   connectWiFi();
   configTime(0, 0, "pool.ntp.org", "time.google.com");
+
+
 }
 
 void loop() {

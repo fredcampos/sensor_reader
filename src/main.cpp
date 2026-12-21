@@ -1,6 +1,6 @@
 #include <DHT.h>
 #include <WiFi.h>
-#include <HTTPClient.h>
+#include <ArduinoHttpClient.h>
 #include <Arduino_JSON.h>
 #include <base64.h>
 #include "env.h"
@@ -8,13 +8,11 @@
 #define DHTPIN 4
 #define DHTTYPE DHT11
 
-#ifdef ESP8266
-int chip_id = ESP.getChipId();
-#elif defined(ESP32)
-int chip_id = ESP.getEfuseMac();
-#endif
 
 DHT dht(DHTPIN, DHTTYPE);
+
+WiFiClient wifi;
+HttpClient http = HttpClient(wifi, host_name, 3000);
 
 void connectWiFi() {
   WiFi.mode(WIFI_STA);
@@ -30,7 +28,7 @@ void connectWiFi() {
   }
 
   if (WiFi.status() == WL_CONNECTED) {
-    Serial.print(" Connected to WiFi");
+    Serial.print(" Connected to WiFi\n");
   } else {
     Serial.println("Wi-Fi connection failed");
   }
@@ -39,7 +37,7 @@ void connectWiFi() {
   IPAddress ip;
   ip.fromString(host_name);   
   Serial.printf("WiFi status: %d, my IP: %s, device name: %s\n", WiFi.status(), WiFi.localIP().toString().c_str(), deviceName.c_str());
-  Serial.println(test.connect(ip, 3000) ? "TCP ok :-D" : "TCP failed :-()"); 
+  Serial.println(test.connect(ip, 3000) ? "TCP ok :-D" : "TCP failed :-(... is your backend sever running?"); 
   test.stop();
 }
 
@@ -51,8 +49,7 @@ int submitReadings(float humidity, float temperature) {
   if (getLocalTime(&timeinfo, 10000)) {
     strftime(observedAt, sizeof(observedAt), "%Y-%m-%dT%H:%M:%SZ", &timeinfo);
   }
-  char url[60] = "";
-  sprintf(url, "http://%s:%s/api/v1/reports", host_name, "3000");
+
   JSONVar doc;
   doc["humidity"]["value"] = humidity;
   doc["humidity"]["unit"] = "%";
@@ -60,33 +57,34 @@ int submitReadings(float humidity, float temperature) {
   doc["temperature"]["value"] = temperature;
   doc["observedAt"] = observedAt;
   doc["deviceId"] = WiFi.getHostname();
-
-  char auth[20];
-  sprintf(auth, "%s:%s", auth_username, auth_password);
-  String authString = "Basic " +  base64::encode(String(auth));
-  HTTPClient http;  
-  http.begin(url);  
-  
-  http.addHeader("Authorization", authString);
-  http.addHeader("Content-Type", "application/json");
   String json = JSON.stringify(doc);
   Serial.print("Uploading: ");
   Serial.println(json);
 
-  int httpCode = http.POST(json);
+  http.beginRequest();
+  http.post("/api/v1/reports");
+  http.sendBasicAuth(auth_username, auth_password);
+  http.sendHeader("Content-Type", "application/json");
+  http.sendHeader("Content-Length", json.length());
+  http.beginBody();
+  http.print(json);
+  http.endRequest();
+
+  int httpCode = http.responseStatusCode();
   
   if (httpCode > 0) {    
     if (httpCode >= 200 && httpCode < 300) {
       Serial.print("Result: ");
-      Serial.println(http.getString());
+      Serial.println(http.responseBody());
     } else {
-      Serial.printf("[HTTP] GET/POST... code: %d\n", httpCode);
+      Serial.printf("[HTTP] POST... code: %d\n", httpCode);
+      return 0;
     }
   } else {
-     Serial.printf("[HTTP] failed: %d (%s)\n", httpCode, http.errorToString(httpCode).c_str());
-    
+     Serial.printf("[HTTP] failed: %d (%s)\n", httpCode, http.responseBody().c_str());    
+     return 0;
   }
-  http.end();
+
   return 1;
 }
 
@@ -116,5 +114,5 @@ void loop() {
     return;
   }
 
-  int result = submitReadings(humidity, temperature);
+  submitReadings(humidity, temperature);
 }

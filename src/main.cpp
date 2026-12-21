@@ -1,118 +1,118 @@
+#include <Arduino.h>
+#include <ArduinoHttpClient.h>
 #include <DHT.h>
 #include <WiFi.h>
-#include <ArduinoHttpClient.h>
-#include <Arduino_JSON.h>
-#include <base64.h>
+#include <time.h>
+
 #include "env.h"
+#include "report.h"
 
-#define DHTPIN 4
-#define DHTTYPE DHT11
+namespace {
 
+constexpr uint8_t DHT_PIN = 4;
+constexpr uint16_t SERVER_PORT = 3000;
+constexpr uint32_t WIFI_TIMEOUT_MS = 20000;
 
-DHT dht(DHTPIN, DHTTYPE);
-
+DHT dht(DHT_PIN, DHT11);
 WiFiClient wifi;
-HttpClient http = HttpClient(wifi, host_name, 3000);
+HttpClient http(wifi, host_name, SERVER_PORT);
+char deviceName[20];
 
-void connectWiFi() {
+bool connectWiFi() {
+  WiFi.setHostname(deviceName);  // must come before WiFi.mode()
   WiFi.mode(WIFI_STA);
   WiFi.begin(ssid, password);
   Serial.print("Connecting");
-  String deviceName = "esp32-" + String((uint32_t)ESP.getEfuseMac(), HEX);
-  WiFi.setHostname(deviceName.c_str());
 
-  unsigned long start = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - start < 20000) {
+  const uint32_t start = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - start < WIFI_TIMEOUT_MS) {
     delay(500);
-    Serial.print(".");
+    Serial.print('.');
   }
 
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.print(" Connected to WiFi\n");
-  } else {
-    Serial.println("Wi-Fi connection failed");
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println(" failed");
+    return false;
   }
-
-  WiFiClient test;
-  IPAddress ip;
-  ip.fromString(host_name);   
-  Serial.printf("WiFi status: %d, my IP: %s, device name: %s\n", WiFi.status(), WiFi.localIP().toString().c_str(), deviceName.c_str());
-  Serial.println(test.connect(ip, 3000) ? "TCP ok :-D" : "TCP failed :-(... is your backend sever running?"); 
-  test.stop();
+  Serial.printf(" connected, IP %s, name %s\n",
+                WiFi.localIP().toString().c_str(), deviceName);
+  return true;
 }
 
-int submitReadings(float humidity, float temperature) {
-  if (WiFi.status() != WL_CONNECTED) return 0;
+bool currentTimeUtc(char *out, size_t size) {
+  struct tm now;
+  if (!getLocalTime(&now)) return false;
+  return strftime(out, size, "%Y-%m-%dT%H:%M:%SZ", &now) > 0;
+}
 
-  char observedAt[21] = "";
-  struct tm timeinfo;
-  if (getLocalTime(&timeinfo, 10000)) {
-    strftime(observedAt, sizeof(observedAt), "%Y-%m-%dT%H:%M:%SZ", &timeinfo);
-  }
-
-  JSONVar doc;
-  doc["humidity"]["value"] = humidity;
-  doc["humidity"]["unit"] = "%";
-  doc["temperature"]["unit"] = "C";
-  doc["temperature"]["value"] = temperature;
-  doc["observedAt"] = observedAt;
-  doc["deviceId"] = WiFi.getHostname();
-  String json = JSON.stringify(doc);
-  Serial.print("Uploading: ");
-  Serial.println(json);
-
+bool postReport(const char *json) {
   http.beginRequest();
-  http.post("/api/v1/reports");
+  if (http.post("/api/v1/reports") != 0) {
+    Serial.println("[HTTP] could not connect");
+    http.stop();
+    return false;
+  }
   http.sendBasicAuth(auth_username, auth_password);
   http.sendHeader("Content-Type", "application/json");
-  http.sendHeader("Content-Length", json.length());
+  http.sendHeader("Content-Length", static_cast<int>(strlen(json)));
   http.beginBody();
   http.print(json);
   http.endRequest();
 
-  int httpCode = http.responseStatusCode();
-  
-  if (httpCode > 0) {    
-    if (httpCode >= 200 && httpCode < 300) {
-      Serial.print("Result: ");
-      Serial.println(http.responseBody());
-    } else {
-      Serial.printf("[HTTP] POST... code: %d\n", httpCode);
-      return 0;
-    }
-  } else {
-     Serial.printf("[HTTP] failed: %d (%s)\n", httpCode, http.responseBody().c_str());    
-     return 0;
+  const int status = http.responseStatusCode();
+  if (status < 0) {
+    Serial.printf("[HTTP] failed: %d\n", status);
+    http.stop();
+    return false;
   }
 
-  return 1;
+  const String body = http.responseBody();
+  Serial.printf("[HTTP] %d %s\n", status, body.c_str());
+  http.stop();
+  return status >= 200 && status < 300;
 }
 
-void setup() {
-  Serial.begin(115200);
-  dht.begin();
-  connectWiFi();
-  delay(3000);
-  Serial.println("Setting time...");
-  delay(3000);
-  configTime(0, 0, "pool.ntp.org", "time.google.com");    
-}
-
-void loop() {
-  delay(reading_delay);
-
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("Wi-Fi lost, reconnecting");
-    connectWiFi();
-  }
-
-  float humidity = dht.readHumidity();
-  float temperature = dht.readTemperature();
-
+void readAndSubmit() {
+  const float humidity = dht.readHumidity();
+  const float temperature = dht.readTemperature();
   if (isnan(humidity) || isnan(temperature)) {
     Serial.println("Read failed, check wiring");
     return;
   }
 
-  submitReadings(humidity, temperature);
+  char observedAt[21];
+  if (!currentTimeUtc(observedAt, sizeof(observedAt))) {
+    Serial.println("Time not synced yet, skipping");
+    return;
+  }
+
+  char json[256];
+  if (!buildReport(json, sizeof(json), humidity, temperature, observedAt, deviceName)) {
+    Serial.println("Payload too large");
+    return;
+  }
+
+  Serial.printf("Uploading: %s\n", json);
+  postReport(json);
+}
+
+}  // namespace
+
+void setup() {
+  Serial.begin(115200);
+  dht.begin();
+
+  snprintf(deviceName, sizeof(deviceName), "esp32-%06x",
+           static_cast<unsigned>(ESP.getEfuseMac() >> 24));
+
+  connectWiFi();
+  configTime(0, 0, "pool.ntp.org", "time.google.com");
+}
+
+void loop() {
+  delay(reading_delay);
+
+  if (WiFi.status() != WL_CONNECTED && !connectWiFi()) return;
+
+  readAndSubmit();
 }

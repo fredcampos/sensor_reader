@@ -6,3 +6,4 @@
 .vscode/ipch
 src/.env
 src/.env.bak
+compile_commands.json

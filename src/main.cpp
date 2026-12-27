@@ -24,7 +24,7 @@ Adafruit_SSD1306 display(128, 64, &Wire, -1);
 
 bool oledConnected() {
   Wire.beginTransmission(0x3C);
-  return Wire.endTransmission() == 0;  // 0 means the device answered
+  return Wire.endTransmission() == 0;  // 0 means the device answered 
 }
 
 void showMessage(const char *format, ...) {
@@ -44,7 +44,7 @@ void showMessage(const char *format, ...) {
 }
 
 bool connectWiFi() {
-  WiFi.setHostname(deviceName);  // must come before WiFi.mode()
+  WiFi.setHostname(deviceName);
   WiFi.mode(WIFI_STA);
   WiFi.begin(ssid, password);
   Serial.print("Connecting");
@@ -82,6 +82,9 @@ void showReadings(float humidity, float temperature) {
 }
 
 bool postReport(const char *json) {
+  if (WiFi.status() != WL_CONNECTED) {
+    return false;
+  }
   http.beginRequest();
   if (http.post("/api/v1/reports") != 0) {
     Serial.println("[HTTP] could not connect");
